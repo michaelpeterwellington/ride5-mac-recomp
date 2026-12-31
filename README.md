@@ -1,3 +1,11 @@
+# RIDE 5 on Apple Silicon
+
+Builds a native Apple Silicon version of **RIDE 5** from your own Windows copy of the game. Start with **[ride5/README.md](ride5/README.md)**.
+
+**No game files are in this repository.** This is a modified copy of [x64-mac-recomp](https://github.com/Zertrox123/x64-mac-recomp) by Zertrox123 (MIT licence), based on commit `6666037`. The original README follows.
+
+---
+
 # x64-mac-recomp
 
 [![CI](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml)
