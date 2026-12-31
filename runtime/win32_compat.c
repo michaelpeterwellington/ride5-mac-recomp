@@ -3085,6 +3085,7 @@ static void raw_input_device_info(CPU64 *c, int wide) {
 static void w_GetRawInputDeviceInfoA(CPU64 *c, void *ud) { (void)ud; raw_input_device_info(c, 0); }
 static void w_GetRawInputDeviceInfoW(CPU64 *c, void *ud) { (void)ud; raw_input_device_info(c, 1); }
 
+extern void rt_register_win32_msvcp(void);
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -3716,5 +3717,6 @@ void rt_register_win32_compat(void) {
     REG("__telemetry_main_invoke_trigger", w_c_ret0);
     REG("__telemetry_main_return_trigger", w_c_ret0);
 
+    rt_register_win32_msvcp();
     #undef REG
 }

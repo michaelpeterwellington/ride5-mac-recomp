@@ -1,3 +1,4 @@
+#include <sys/sysctl.h>
 #include <stdatomic.h>
 #include "runtime64.h"
 
@@ -232,6 +233,9 @@ RTShimFn rt_find_shim(const char *name, void **out_userdata) {
 #endif
     return NULL;
 }
+
+/* Set by a shim library that needs dynamic thunks before guest code runs. */
+void (*g_rt_dispatch_ready)(void);
 
 uint64_t rt_alloc_dynamic_thunk(const char *name, RTShimFn fn, void *userdata) {
     pthread_mutex_lock(&g_rt_mu);
@@ -866,6 +870,9 @@ void rt_init(int argc, char **argv, char **envp) {
             disp_insert(g_rt_imports[i].addr, SLOT_UNRESOLVED, NULL, NULL, NULL, g_rt_imports[i].name);
         }
     }
+#ifndef ELF64_ARCH32
+    if (g_rt_dispatch_ready) g_rt_dispatch_ready();
+#endif
 }
 
 int rt_has_dispatch(uint64_t addr) {
@@ -1008,6 +1015,35 @@ uint64_t rt_invoke64(CPU64 *c, uint64_t target,
     c->rip = saved_rip; c->rsp = saved_rsp;
     memcpy(c->xmm, saved_xmm, sizeof(saved_xmm));
     return ret;
+}
+
+/* The CPU reported to the guest: an Intel core with SSE4.2 and no AVX. r = eax, ebx, ecx, edx. */
+void rt_cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+    r[0] = r[1] = r[2] = r[3] = 0;
+    switch (leaf) {
+    case 0: r[0] = 7; r[1] = 0x756e6547U; r[2] = 0x6c65746eU; r[3] = 0x49656e69U; break;
+    case 1: r[0] = 0x000306c3U; r[1] = 0x00100800U; r[2] = 0x00982201U; r[3] = 0x078bfbffU; break; /* CLFLUSH line 8*8 */
+    case 4: { /* type|level, line-1 | (ways-1)<<22, sets-1 */
+        static const uint32_t t[4][3] = {
+            {0x04000121U, 0x01C0003FU, 63U}, {0x04000122U, 0x01C0003FU, 63U},
+            {0x04000143U, 0x01C0003FU, 511U}, {0x04000163U, 0x03C0003FU, 8191U}};
+        if (sub < 4) { r[0] = t[sub][0]; r[1] = t[sub][1]; r[2] = t[sub][2]; }
+        break;
+    }
+    case 0x80000000U: r[0] = 0x80000008U; break;
+    case 0x80000001U: r[2] = 0x00000021U; r[3] = 0x2c100800U; break;
+    case 0x80000002U: case 0x80000003U: case 0x80000004U: {
+        char name[64] = {0};
+        size_t n = sizeof(name) - 1;
+        if (sysctlbyname("machdep.cpu.brand_string", name, &n, NULL, 0) != 0) snprintf(name, sizeof(name), "Apple Silicon");
+        memcpy(r, name + (leaf - 0x80000002U) * 16U, 16);
+        break;
+    }
+    case 0x80000006U: r[2] = 0x01006040U; break; /* L2: 256 KiB, 8-way, 64-byte lines */
+    case 0x80000007U: r[3] = 0x100U; break;      /* invariant TSC */
+    case 0x80000008U: r[0] = 0x3027U; break;
+    default: break;
+    }
 }
 
 uint64_t rt_invoke_win64(CPU64 *c, uint64_t target,

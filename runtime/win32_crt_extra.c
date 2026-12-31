@@ -487,6 +487,7 @@ static void w_InitializeConditionVariable(CPU64 *c, void *ud){ (void)ud; get_cv(
 static void w_WakeConditionVariable(CPU64 *c, void *ud)      { (void)ud; pthread_cond_signal(get_cv(c->rcx)); }
 static void w_WakeAllConditionVariable(CPU64 *c, void *ud)   { (void)ud; pthread_cond_broadcast(get_cv(c->rcx)); }
 extern pthread_mutex_t *win32_lookup_cs(uint64_t addr);
+extern void win32_cs_adjust_depth(pthread_mutex_t *mu, int by);
 extern void win32_set_last_error(uint32_t err);
 /* Record why a file call on `px` failed. .NET reads GetLastError()==0 after a failed
  * GetFileAttributesEx as "the file exists", so every failure path must report something. */
@@ -576,7 +577,10 @@ static void w_SleepConditionVariableSRW(CPU64 *c, void *ud) {
 }
 static void w_SleepConditionVariableCS(CPU64 *c, void *ud) {
     (void)ud;
-    sleep_cv_with_mutex(c, win32_lookup_cs(c->rdx));
+    pthread_mutex_t *mu = win32_lookup_cs(c->rdx);
+    win32_cs_adjust_depth(mu, -1);
+    sleep_cv_with_mutex(c, mu);
+    win32_cs_adjust_depth(mu, 1);
 }
 static void w_InitializeSListHead(CPU64 *c, void *ud)        { (void)ud; if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16); }
 

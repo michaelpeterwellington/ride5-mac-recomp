@@ -1474,6 +1474,46 @@ static void w_crt_findnext_a_impl(CPU64 *c, int is_64) {
 static void w_crt_findnext_a(CPU64 *c, void *ud)   { (void)ud; w_crt_findnext_a_impl(c, 0); }
 static void w_crt_findnext64_a(CPU64 *c, void *ud) { (void)ud; w_crt_findnext_a_impl(c, 1); }
 
+/* ---- Local additions for RIDE 5 ---- */
+static void w_llroundf(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)llroundf(c->xmm[0].f[0]); }
+static void w_lstrcmpA_x(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *a = (const char *)(uintptr_t)c->rcx, *b = (const char *)(uintptr_t)c->rdx;
+    c->rax = (uint64_t)(int64_t)strcmp(a ? a : "", b ? b : "");
+}
+static void w_strncat_s_x(CPU64 *c, void *ud) {
+    (void)ud;
+    char *d = (char *)(uintptr_t)c->rcx;
+    const char *s = (const char *)(uintptr_t)c->r8;
+    size_t cap = (size_t)c->rdx, cnt = (size_t)c->r9;
+    if (!d || !cap) { c->rax = EINVAL; return; }
+    size_t have = strnlen(d, cap);
+    if (!s || have == cap) { d[0] = 0; c->rax = EINVAL; return; }
+    size_t n = strnlen(s, cnt), room = cap - have - 1;
+    int trunc = (cnt == (size_t)-1);
+    if (n > room && !trunc) { d[0] = 0; c->rax = ERANGE; return; }
+    int cut = n > room;
+    if (cut) n = room;
+    memcpy(d + have, s, n); d[have + n] = 0;
+    c->rax = cut ? 80U /* STRUNCATE */ : 0;
+}
+static void w_wcsncat_s_x(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *d = (uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *s = (const uint16_t *)(uintptr_t)c->r8;
+    size_t cap = (size_t)c->rdx, cnt = (size_t)c->r9, have = 0, n = 0;
+    if (!d || !cap) { c->rax = EINVAL; return; }
+    while (have < cap && d[have]) have++;
+    if (!s || have == cap) { d[0] = 0; c->rax = EINVAL; return; }
+    while (n < cnt && s[n]) n++;
+    size_t room = cap - have - 1;
+    if (n > room && cnt != (size_t)-1) { d[0] = 0; c->rax = ERANGE; return; }
+    int cut = n > room;
+    if (cut) n = room;
+    memcpy(d + have, s, n * 2); d[have + n] = 0;
+    c->rax = cut ? 80U /* STRUNCATE */ : 0;
+}
+
 void rt_register_win32_ucrt(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
     /* UCRT Math */
@@ -1616,7 +1656,8 @@ void rt_register_win32_ucrt(void) {
     REG("_set_errno", w_set_errno); REG("_get_errno", w_get_errno);
     REG("_set_invalid_parameter_handler", w_u_ret0);
     REG("system", w_crt_system); REG("rand_s", w_rand_s);
-    REG("lround", w_lround); REG("lroundf", w_lroundf);
+    REG("lround", w_lround); REG("lroundf", w_lroundf); REG("llroundf", w_llroundf);
+    REG("lstrcmpA", w_lstrcmpA_x); REG("strncat_s", w_strncat_s_x); REG("wcsncat_s", w_wcsncat_s_x);
     REG("_strlwr", w_strlwr); REG("_strupr", w_strupr); REG("_strrev", w_strrev);
     REG("_wcsnicmp", w_wcsnicmp); REG("wcsncmp", w_wcsncmp); REG("wcsnlen", w_wcsnlen);
     REG("wctype", w_wctype);

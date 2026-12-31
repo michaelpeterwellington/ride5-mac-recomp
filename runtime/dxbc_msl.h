@@ -41,6 +41,8 @@ typedef struct {
 
 /* Translate a DXBC container (SM4/SM5/SM5.1 VS/PS/CS or SM6 DXIL) into Apple Metal Shading Language.
  * Returns 0 on success (caller frees out->msl_source), non-zero on error. */
+/* Set by a caller that fills _buf_sz[40..79] with view sizes in words: raw/structured access is then range-checked. */
+extern int g_dxbc_buffer_bounds;
 int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out);
 
 /* Translate a SM6 DXIL chunk (LLVM 3.7 bitcode) with parsed ISG1/OSG1 signatures into MSL. */

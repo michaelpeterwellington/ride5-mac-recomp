@@ -3893,12 +3893,8 @@ def lift_insn(
     # CPUID / RDTSC
     if m == "cpuid":
         return (
-            "{ uint32_t _leaf = GET32(c->rax); "
-            "if (_leaf == 0) { SET32(c->rax, 1); SET32(c->rbx, 0x756e6547); SET32(c->rdx, 0x49656e69); SET32(c->rcx, 0x6c65746e); } "
-            "else if (_leaf == 1) { SET32(c->rax, 0x000306c3); SET32(c->rbx, 0); SET32(c->rcx, 0x00982201); SET32(c->rdx, 0x078bfbff); } "
-            "else if (_leaf == 0x80000000U) { SET32(c->rax, 0x80000001U); SET32(c->rbx, 0); SET32(c->rcx, 0); SET32(c->rdx, 0); } "
-            "else if (_leaf == 0x80000001U) { SET32(c->rax, 0); SET32(c->rbx, 0); SET32(c->rcx, 0x00000021U); SET32(c->rdx, 0x2c100800U); } "
-            "else { SET32(c->rax, 0); SET32(c->rbx, 0); SET32(c->rcx, 0); SET32(c->rdx, 0); } }"
+            "{ extern void rt_cpuid(uint32_t, uint32_t, uint32_t *); uint32_t _r[4]; rt_cpuid(GET32(c->rax), GET32(c->rcx), _r); "
+            "SET32(c->rax, _r[0]); SET32(c->rbx, _r[1]); SET32(c->rcx, _r[2]); SET32(c->rdx, _r[3]); }"
         )
     if m in ("rdtsc", "rdtscp"):
         aux = " SET32(c->rcx, 0);" if m == "rdtscp" else ""
@@ -4415,6 +4411,12 @@ def _lift_pe_chunk_worker(
     return os.path.abspath(cpath), func_meta, direct_refs, ext_refs, local_unimpl
 
 
+_DATA_AS_CODE = frozenset((
+    "in", "out", "insb", "insd", "outsb", "outsd", "hlt", "cli", "sti", "iretd", "iretq", "iret", "sysret", "sysexit",
+    "retf", "lcall", "ljmp", "enter", "les", "lds", "arpl", "xlatb", "salc", "wrmsr", "rdmsr", "int", "int1", "into",
+))
+
+
 def _lift_missed_ext_shard(
     mod: dict,
     cpath: str,
@@ -4485,11 +4487,27 @@ def _lift_missed_ext_shard(
         # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
         fn_end = insns[-1].next_addr
         max_tgt = addr
+        ind_jmp = False
+        junk = False
         for k, ins in enumerate(insns):
+            # Data decoded as code: stop following it, or its random branches seed endless functions.
+            if ins.mnemonic in _DATA_AS_CODE or img[ins.addr - map_addr:ins.addr - map_addr + 4] == b"\0\0\0\0" or (
+                k and insns[k - 1].next_addr != ins.addr
+            ):
+                junk = True
+                insns = insns[:k]
+                break
             if ins.ops and (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)):
                 t = parse_imm(ins.ops[0])
                 if t is not None and addr <= t < fn_end and t > max_tgt:
                     max_tgt = t
+            if ins.mnemonic == "jmp" and ins.ops and parse_imm(ins.ops[0]) is None and "rip" not in ins.ops[0]:
+                ind_jmp = True  # Switch dispatch: its cases follow without a visible branch.
+            if not ind_jmp and ins.mnemonic in ("ret", "jmp", "ud2") and ins.next_addr > max_tgt and not (
+                k + 1 < len(insns) and insns[k + 1].mnemonic == "nop"
+            ):
+                insns = insns[:k + 1]
+                break
             if ins.mnemonic in ("ret", "retf", "int3", "ud2") and ins.next_addr > max_tgt and (
                 k + 1 == len(insns) or insns[k + 1].mnemonic == "int3"
             ):
@@ -4499,17 +4517,22 @@ def _lift_missed_ext_shard(
                 if k > 0:
                     insns = insns[:k]
                     break
-        if not insns:
+        if not insns or junk:
             continue
         fn.insns = insns
         emitted.add(addr)
         batch_funcs.append(fn)
+        # Branches to an instruction of this same body become gotos; queueing them as separate
+        # functions makes overlapping copies that grow quadratically on large UE4 modules.
+        own = {i.addr for i in insns}
         for ins in insns:
             if ins.ops and (
                 ins.mnemonic in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                 or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
             ):
                 t = parse_imm(ins.ops[0])
+                if ins.mnemonic != "call" and t in own:
+                    continue
                 if t is not None and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
                     queue.append(t)
         for t in _lea_rip_targets(insns):
@@ -4533,11 +4556,19 @@ def _lift_missed_ext_shard(
             fn for fn in batch_funcs
             if not any(lo <= fn.addr < hi for lo, hi in jt_tails)
         ]
-    with open(cpath, "w") as out:
+    # Split into parts so one missed-function file never becomes too large for clang.
+    part, written = 0, 0
+    out = open(cpath, "w")
+    try:
         out.write(header)
         for fn in batch_funcs:
             if not fn.insns:
                 continue
+            if written > 16 * 1024 * 1024:
+                out.close()
+                part, written = part + 1, 0
+                out = open(f"{os.path.splitext(cpath)[0]}_p{part:02d}.c", "w")
+                out.write(header)
             end_a = fn.insns[-1].next_addr if _func_has_ind_jmp(fn, is_arch32) else 0
             func_meta.append((fn.addr, end_a))
             code = emit_function_c(
@@ -4549,6 +4580,9 @@ def _lift_missed_ext_shard(
                 direct_refs.add(int(mref.group(1), 16))
             out.write(code)
             out.write("\n\n")
+            written += len(code)
+    finally:
+        out.close()
     if not func_meta:
         try:
             os.remove(cpath)
@@ -4556,6 +4590,29 @@ def _lift_missed_ext_shard(
             pass
         return "", [], set(), []
     return os.path.abspath(cpath), func_meta, direct_refs, local_unimpl
+
+
+def _exclude_random_tables(image_path: str, map_addr: int, exec_ranges: List[List[int]]) -> List[List[int]]:
+    """Drop 4 KiB blocks of random-looking data from the code ranges.
+
+    OpenSSL keeps its 148 KiB P-256 table in .text. Decoded as code, its random branches seed
+    thousands of bogus functions. Real x86 code stays below 7 bits/byte; these tables are near 8."""
+    import math
+    from collections import Counter
+    with open(image_path, "rb") as f:
+        img = f.read()
+    out: List[List[int]] = []
+    for lo, hi in ((int(a), int(b)) for a, b in exec_ranges if b > a):
+        cur = lo
+        for a in range(lo, hi - 4095, 4096):
+            w = img[a - map_addr:a - map_addr + 4096]
+            if len(w) == 4096 and -sum(v / 4096 * math.log2(v / 4096) for v in Counter(w).values()) >= 7.5:
+                if a > cur:
+                    out.append([cur, a])
+                cur = a + 4096
+        if hi > cur:
+            out.append([cur, hi])
+    return out
 
 
 def _split_pe_chunks(exec_ranges: List[List[int]], code_roots: List[int], target_bytes: int = 4 * 1024 * 1024) -> List[Tuple[List[List[int]], List[int]]]:
@@ -4657,6 +4714,8 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             er = mod.get("exec_ranges") or []
             if not er or not mod.get("image_path") or not mod.get("code_roots"):
                 continue
+            er = _exclude_random_tables(mod["image_path"], int(mod.get("map_addr", mod["base"])), er)
+            mod = dict(mod, exec_ranges=er)
             mod_header, u_sites, u_ov = _unity_mod_header_and_ov(mod)
             er_t = [(int(lo), int(hi)) for lo, hi in er if hi > lo]
             mod_meta_info.append((mi, mod, mod_header, u_sites, u_ov, er_t))
@@ -4719,9 +4778,12 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             spath, fmeta, drefs, sunimpl = _lift_missed_ext_shard(
                 mod, epath, mod_header, missed, is_arch32, is_pe, u_sites, u_ov, import_addrs, seen_addrs, layout_fmt,
             )
+            print(f"lift64: {mod['name']}: {len(missed)} missed target(s) -> {len(fmeta)} extra function(s)", flush=True)
             if not spath:
                 continue
             shard_files.append(spath)
+            stem = os.path.splitext(spath)[0]
+            shard_files.extend(p for k in range(1, 1000) if os.path.isfile(p := f"{stem}_p{k:02d}.c"))
             unimpl.extend(sunimpl)
             all_direct_refs.update(drefs)
             for addr, end_a in fmeta:

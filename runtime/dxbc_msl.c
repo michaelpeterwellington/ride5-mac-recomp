@@ -145,11 +145,36 @@ static void emit_vs_layer(StrBuf *sb, const DxbcTranslated *out) {
     while (k < 3 && !(e->mask & (1U << k))) k++;
     sb_appendf(sb, "    _out._layer = as_type<uint>(o%u.%c);\n", e->reg & 31U, "xyzw"[k]);
 }
-static void emit_ps_return(StrBuf *sb, int rt_count, int writes_depth) {
-    if (rt_count == 1 && !writes_depth) { sb_appendf(sb, "    return o0;\n"); return; }
+/* Metal type of colour output i. Registers hold raw bits as float4, so integer targets need the bits, not the value. */
+static const char *ps_out_type(const DxbcTranslated *out, int i) {
+    for (int k = 0; k < out->num_outputs; k++) {
+        const DxbcSigElem *e = &out->outputs[k];
+        if (e->reg != (uint32_t)i) continue; /* depth and coverage outputs have no register */
+        if (e->comp_type == 1) return "uint4";
+        if (e->comp_type == 2) return "int4";
+        return "float4";
+    }
+    return "float4";
+}
+static void emit_ps_output(StrBuf *sb, const DxbcTranslated *out, int i) {
+    const char *t = ps_out_type(out, i);
+    if (t[0] == 'f') sb_appendf(sb, "o%d", i);
+    else sb_appendf(sb, "as_type<%s>(o%d)", t, i);
+}
+static void emit_ps_return(StrBuf *sb, const DxbcTranslated *out, int rt_count) {
+    if (rt_count == 1 && !out->ps_writes_depth) {
+        sb_appendf(sb, "    return ");
+        emit_ps_output(sb, out, 0);
+        sb_appendf(sb, ";\n");
+        return;
+    }
     sb_appendf(sb, "    PSOut _pout;\n");
-    for (int i = 0; i < rt_count; i++) sb_appendf(sb, "    _pout.o%d = o%d;\n", i, i);
-    if (writes_depth) sb_appendf(sb, "    _pout._depth = _odepth.x;\n");
+    for (int i = 0; i < rt_count; i++) {
+        sb_appendf(sb, "    _pout.o%d = ", i);
+        emit_ps_output(sb, out, i);
+        sb_appendf(sb, ";\n");
+    }
+    if (out->ps_writes_depth) sb_appendf(sb, "    _pout._depth = _odepth.x;\n");
     sb_appendf(sb, "    return _pout;\n");
 }
 
@@ -197,6 +222,7 @@ static void fmt_sem_attr(const DxbcSigElem *e, char *out, size_t cap) {
 }
 
 static _Thread_local uint32_t g_cb_emitted = 0xFFFFFFFFU;
+int g_dxbc_buffer_bounds = 0;
 
 static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) {
     static const char ch[4] = {'x', 'y', 'z', 'w'};
@@ -543,6 +569,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     if (uses_uav_ctr && next_buf <= 30) out->uav_ctr_slot = next_buf++;
     out->uses_cmp_samp = uses_cmp_samp;
     if (uses_cmp_samp && next_buf <= 30) out->cmp_samp_slot = next_buf++;
+    /* Raw/structured access needs the bound sizes too: D3D11 defines out-of-range access, Metal does not. */
+    if (g_dxbc_buffer_bounds && (out->uav_buf_n || out->srv_buf_n)) uses_bufinfo = 1;
     out->uses_bufinfo = uses_bufinfo;
     if (uses_bufinfo && next_buf <= 30) out->bufinfo_slot = next_buf++;
 
@@ -550,6 +578,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     memcpy(out->uav_dim, uav_dim, sizeof(uav_dim));
     StrBuf sb = {0};
     sb_appendf(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+    const int chk_buf = g_dxbc_buffer_bounds && uses_bufinfo && out->bufinfo_slot != 0xFF; /* _buf_sz[40+t] / [72+u]: size in words */
+    if (chk_buf)
+        sb_appendf(&sb, "static inline uint _ldw(const device uint *b, uint i, uint n) { return i < n ? b[i] : 0u; }\n"
+                        "static inline void _stw(device uint *b, uint i, uint n, uint v) { if (i < n) b[i] = v; }\n");
     if (uses_cmp_samp) {
         sb_appendf(&sb, "static inline float _dxbc_cmp(uint fn, float r, float s) {\n"
                         "    switch (fn & 15u) {\n"
@@ -834,13 +866,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         if (ps_rt_count > 1 || out->ps_writes_depth) {
             sb_appendf(&sb, "struct PSOut {\n");
             for (int i = 0; i < ps_rt_count; i++)
-                sb_appendf(&sb, "    float4 o%d [[color(%d)]];\n", i, i);
+                sb_appendf(&sb, "    %s o%d [[color(%d)]];\n", ps_out_type(out, i), i, i);
             if (out->ps_writes_depth)
                 sb_appendf(&sb, "    float _depth [[depth(%s)]];\n",
                            out->ps_writes_depth == 38 ? "greater" : (out->ps_writes_depth == 39 ? "less" : "any"));
             sb_appendf(&sb, "};\n\nfragment PSOut fs_main(");
         } else {
-            sb_appendf(&sb, "fragment float4 fs_main(");
+            sb_appendf(&sb, "fragment %s fs_main(", ps_out_type(out, 0));
         }
         int first_arg = 1;
         if (n_ps_in > 0) { sb_appendf(&sb, "PSIn in [[stage_in]]"); first_arg = 0; }
@@ -1013,15 +1045,17 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             const char *atype = is_signed ? "atomic_int" : "atomic_uint";
             const char *vtype = is_signed ? "int" : "uint";
             fmt_src(&s0, 0x1, a2, sizeof(a2));
+            char inr[48] = "";
+            if (chk_buf && !is_tg) snprintf(inr, sizeof(inr), "if (_bo < _buf_sz[%uu]) ", 72U + ridx);
             if (is_cmp) {
                 char cbuf[256];
                 fmt_src(&scmp, 0x1, cbuf, sizeof(cbuf));
-                sb_appendf(&sb, "uint _ce = as_type<uint>(%s); atomic_compare_exchange_weak_explicit((%s atomic_uint *)&%s%u[_bo], &_ce, as_type<uint>(%s), memory_order_relaxed, memory_order_relaxed);",
-                           cbuf, aspace, bname, ridx, a2);
+                sb_appendf(&sb, "uint _ce = as_type<uint>(%s); %satomic_compare_exchange_weak_explicit((%s atomic_uint *)&%s%u[_bo], &_ce, as_type<uint>(%s), memory_order_relaxed, memory_order_relaxed);",
+                           cbuf, inr, aspace, bname, ridx, a2);
                 if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, " %s = as_type<float>(_ce);", ds); }
             } else {
-                sb_appendf(&sb, "%s _ov = %s((%s %s *)&%s%u[_bo], as_type<%s>(%s), memory_order_relaxed);",
-                           vtype, afn, aspace, atype, bname, ridx, vtype, a2);
+                sb_appendf(&sb, "%s _ov = 0; %s_ov = %s((%s %s *)&%s%u[_bo], as_type<%s>(%s), memory_order_relaxed);",
+                           vtype, inr, afn, aspace, atype, bname, ridx, vtype, a2);
                 if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, " %s = as_type<float>(_ov);", ds); }
             }
             sb_appendf(&sb, " }\n");
@@ -1053,7 +1087,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 emit_vs_layer(&sb, out);
                 sb_appendf(&sb, "    return _out;\n");
             } else {
-                emit_ps_return(&sb, ps_rt_count, out->ps_writes_depth);
+                emit_ps_return(&sb, out, ps_rt_count);
             }
             if (opc == 63) sb_appendf(&sb, "    }\n");
             p = end;
@@ -1901,7 +1935,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                                 : (uint32_t)lane;
                     char dl[128];
                     fmt_dst_lane(&d, i, dl, sizeof(dl));
-                    sb_appendf(&sb, " %s = as_type<float>(%s%u[_bo + %uu]);", dl, bname, ridx, sw);
+                    if (chk_buf && bname[0] != 'g')
+                        sb_appendf(&sb, " %s = as_type<float>(_ldw(%s%u, _bo + %uu, _buf_sz[%uu]));", dl, bname, ridx, sw, (bname[0] == 'u' ? 72U : 40U) + ridx);
+                    else
+                        sb_appendf(&sb, " %s = as_type<float>(%s%u[_bo + %uu]);", dl, bname, ridx, sw);
                     lane++;
                 }
             }
@@ -1932,7 +1969,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             for (int i = 0; i < 4; i++) {
                 if (m & (1U << i)) {
                     fmt_src(&s0, 1U << i, a2, sizeof(a2));
-                    sb_appendf(&sb, " %s%u[_bo + %du] = as_type<uint>(%s);", bname, ridx, lane, a2);
+                    if (chk_buf && bname[0] == 'u')
+                        sb_appendf(&sb, " _stw(u%u, _bo + %du, _buf_sz[%uu], as_type<uint>(%s));", ridx, lane, 72U + ridx, a2);
+                    else
+                        sb_appendf(&sb, " %s%u[_bo + %du] = as_type<uint>(%s);", bname, ridx, lane, a2);
                     lane++;
                 }
             }
@@ -2042,7 +2082,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             emit_vs_layer(&sb, out);
             sb_appendf(&sb, "    return _out;\n");
         } else {
-            emit_ps_return(&sb, ps_rt_count, out->ps_writes_depth);
+            emit_ps_return(&sb, out, ps_rt_count);
         }
     }
     if (out->is_compute && cs_skipped_op) {

@@ -1,3 +1,4 @@
+#include <math.h>
 #include "runtime64.h"
 #include "win64_abi.h"
 #include "win32_common.h"
@@ -1343,6 +1344,22 @@ static void xa2_queue_pcm(SDL_AudioDeviceID dev, int is_float, uint32_t bits, fl
         SDL_QueueAudio(dev, (const void *)(uintptr_t)data, bytes);
     }
 }
+/* ELF64_AUDIO_LEVEL: once a second, the loudest sample submitted, the voice volume and what the device still holds. */
+static void xa2_log_level(const XA2SourceVoice *sv, uint64_t data, uint32_t bytes) {
+    static int on = -1;
+    static float peak;
+    static uint32_t n, last;
+    if (on < 0) on = getenv("ELF64_AUDIO_LEVEL") != NULL;
+    if (!on || !data) return;
+    if (sv->is_float) for (uint32_t i = 0; i + 4 <= bytes; i += 4) { float a = fabsf(*(const float *)(uintptr_t)(data + i)); if (a > peak) peak = a; }
+    else if (sv->bits == 16) for (uint32_t i = 0; i + 2 <= bytes; i += 2) { float a = fabsf(*(const int16_t *)(uintptr_t)(data + i) / 32768.0f); if (a > peak) peak = a; }
+    n++;
+    uint32_t t = SDL_GetTicks();
+    if (t - last < 1000) return;
+    fprintf(stderr, "[level] t=%u peak=%.4f vol=%.2f buffers=%u queued=%u status=%d fmt=%ubit%s\n", t / 1000, peak, sv->volume, n,
+            sv->dev ? SDL_GetQueuedAudioSize(sv->dev) : 0, sv->dev ? (int)SDL_GetAudioDeviceStatus(sv->dev) : -1, sv->bits, sv->is_float ? "f" : "");
+    last = t; peak = 0; n = 0;
+}
 static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
     (void)ud;
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
@@ -1369,6 +1386,7 @@ static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
         uint64_t play_len = play_length ? (uint64_t)play_length * bpf : (uint64_t)bytes - play_off;
         if (play_len > (uint64_t)bytes - play_off) play_len = (uint64_t)bytes - play_off;
         uint64_t play_end = play_off + play_len;
+        if (data) xa2_log_level(sv, data + play_off, (uint32_t)play_len);
         uint64_t queued_bytes = 0;
         int queued_audio = (dev && data && play_len > 0);
         if (queued_audio) {

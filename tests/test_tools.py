@@ -208,11 +208,19 @@ class TestLift64(unittest.TestCase):
         self.assertIn("f_add(c, _r_rax, 0x1ULL, 64)", code)
         self.assertIn("f_adc(c, _r_rdx, 0x0ULL, 64)", code)
 
+    def test_runtime_cpuid_reports_features_and_cache_line(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src = open(os.path.join(root, "runtime", "runtime64.c"), encoding="utf-8").read()
+        body = src[src.index("void rt_cpuid("):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("0x00982201U", body)  # SSE3, SSSE3, CX16, SSE4.1, SSE4.2, POPCNT; no AVX
+        self.assertIn("case 0x80000006U: r[2] = 0x01006040U", body)  # 64-byte lines
+
     def test_godot4_insns_and_atomics(self):
         for txt, needle in (
             ("xchg dword ptr [r10], ecx", "__atomic_exchange_n"),
             ("mfence", "__atomic_thread_fence"),
-            ("cpuid", "0x00982201"),
+            ("cpuid", "rt_cpuid("),
             ("vcvtph2ps xmm0, xmm1", "rt_f16_to_f32"),
             ("vcvtps2ph xmm0, xmm1, 0x0", "rt_f32_to_f16"),
             ("shrx eax, ecx, edx", ">>"),

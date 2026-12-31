@@ -2,11 +2,13 @@
 #include "win32_common.h"
 #include "win64_abi.h"
 
+#include <CoreGraphics/CoreGraphics.h>
 #include <SDL.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -206,6 +208,15 @@ typedef struct {
     pthread_mutex_t *mu;
 } CsEntry;
 
+/* The mutex must stay first: win32_lookup_cs hands out &CsLock.mu. */
+typedef struct {
+    pthread_mutex_t  mu;
+    int              depth;       /* recursion depth, only touched by the owner */
+    _Atomic int      waiters;
+    _Atomic uint64_t wait_since;  /* ns when the longest current wait began, 0 = none */
+    _Atomic uint64_t taken;       /* how many times a waiter got the lock */
+} CsLock;
+
 static pthread_mutex_t g_cs_map_mu = PTHREAD_MUTEX_INITIALIZER;
 static CsEntry         g_cs_ht[CS_HASH_SIZE];
 static CsEntry        *g_cs_overflow = NULL;
@@ -230,7 +241,7 @@ pthread_mutex_t *win32_lookup_cs(uint64_t addr) {
     for (uint32_t probe = 0; probe < 32; probe++) {
         CsEntry *e = &g_cs_ht[(idx + probe) & CS_HASH_MASK];
         if (!e->mu) {
-            pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+            pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(CsLock));
             pthread_mutexattr_t attr;
             pthread_mutexattr_init(&attr);
             pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -258,7 +269,7 @@ pthread_mutex_t *win32_lookup_cs(uint64_t addr) {
         g_cs_ov_cap = g_cs_ov_cap ? g_cs_ov_cap * 2 : 64;
         g_cs_overflow = (CsEntry *)realloc(g_cs_overflow, g_cs_ov_cap * sizeof(CsEntry));
     }
-    pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+    pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(CsLock));
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -903,9 +914,42 @@ static void w_GetSystemInfo(CPU64 *c, void *ud) {
 /* CriticalSection */
 static void w_InitializeCriticalSection(CPU64 *c, void *ud) { (void)ud; win32_lookup_cs(c->rcx); }
 static void w_InitializeCriticalSectionAndSpinCount(CPU64 *c, void *ud) { (void)ud; win32_lookup_cs(c->rcx); c->rax = 1; }
-static void w_EnterCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_lock(win32_lookup_cs(c->rcx)); }
-static void w_TryEnterCriticalSection(CPU64 *c, void *ud) { (void)ud; c->rax = (pthread_mutex_trylock(win32_lookup_cs(c->rcx)) == 0) ? 1 : 0; }
-static void w_LeaveCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_unlock(win32_lookup_cs(c->rcx)); }
+/* macOS mutexes let a thread that releases and at once retakes a lock starve the
+ * waiters for ever (RIDE 5's sound thread did that to its bank loader, so a race
+ * never finished loading). A releasing thread steps aside, for 2 ms at most, once
+ * somebody has been waiting longer than CS_STARVE_NS. */
+#define CS_STARVE_NS 5000000ULL
+void win32_cs_adjust_depth(pthread_mutex_t *mu, int by) { ((CsLock *)mu)->depth += by; }
+static void w_EnterCriticalSection(CPU64 *c, void *ud) {
+    (void)ud;
+    CsLock *l = (CsLock *)win32_lookup_cs(c->rcx);
+    if (pthread_mutex_trylock(&l->mu) != 0) {
+        uint64_t none = 0;
+        atomic_fetch_add(&l->waiters, 1);
+        atomic_compare_exchange_strong(&l->wait_since, &none, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        pthread_mutex_lock(&l->mu);
+        atomic_store(&l->wait_since, atomic_fetch_sub(&l->waiters, 1) > 1 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0);
+        atomic_fetch_add(&l->taken, 1);
+    }
+    l->depth++;
+}
+static void w_TryEnterCriticalSection(CPU64 *c, void *ud) {
+    (void)ud;
+    CsLock *l = (CsLock *)win32_lookup_cs(c->rcx);
+    c->rax = (pthread_mutex_trylock(&l->mu) == 0) ? 1 : 0;
+    if (c->rax) l->depth++;
+}
+static void w_LeaveCriticalSection(CPU64 *c, void *ud) {
+    (void)ud;
+    CsLock *l = (CsLock *)win32_lookup_cs(c->rcx);
+    int last = --l->depth <= 0;
+    uint64_t taken = atomic_load(&l->taken);
+    pthread_mutex_unlock(&l->mu);
+    if (!last || atomic_load_explicit(&l->waiters, memory_order_relaxed) <= 0) return;
+    uint64_t since = atomic_load(&l->wait_since), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!since || now < since + CS_STARVE_NS) return;
+    for (int i = 0; i < 40 && atomic_load(&l->taken) == taken; i++) usleep(50);
+}
 static void w_DeleteCriticalSection(CPU64 *c, void *ud)   { (void)ud; (void)c; }
 
 /* Threads & Events */
@@ -1026,6 +1070,16 @@ static void w_CreateThread(CPU64 *c, void *ud) {
     pthread_mutex_unlock(&g_wh_mu);
     if (tid_out) W32(tid_out, (uint32_t)tid);
     c->rax = handle;
+}
+/* uintptr_t _beginthread(void (*start)(void *), unsigned stack, void *arg) */
+static void w_beginthread(CPU64 *c, void *ud) {
+    uint64_t start = c->rcx, arg = c->r8, sp = c->rsp;
+    c->rcx = 0; c->r8 = start; c->r9 = arg;
+    c->rsp -= 64; /* own argument area, so the caller's stack is left alone */
+    W64(c->rsp + 0x28, 0); W64(c->rsp + 0x30, 0);
+    w_CreateThread(c, ud);
+    c->rsp = sp;
+    if (!c->rax) c->rax = ~0ULL;
 }
 static void w_SuspendThread(CPU64 *c, void *ud) {
     (void)ud;
@@ -1852,6 +1906,24 @@ static int          g_raw_kbd_reg = 0;
 static int          g_bb_w = 0, g_bb_h = 0;
 static int          g_last_wm_size_w = 0, g_last_wm_size_h = 0;
 
+/* ELF64_RETINA=1: report the panel's real pixels to the game; windows are still sized in points. */
+static double win32_retina_scale(void) {
+    static double sc = 0.0;
+    if (sc == 0.0) {
+        sc = 1.0;
+        const char *e = getenv("ELF64_RETINA");
+        if (e && *e == '1' && !getenv("ELF64_HEADLESS")) {
+            CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
+            if (m) {
+                size_t pw = CGDisplayModeGetPixelWidth(m), w = CGDisplayModeGetWidth(m);
+                if (w && pw > w) sc = (double)pw / (double)w;
+                CGDisplayModeRelease(m);
+            }
+        }
+    }
+    return sc;
+}
+
 void win32_desktop_size(int *w, int *h) {
     int dw = 1512, dh = 982;
     if (!getenv("ELF64_HEADLESS")) {
@@ -1859,7 +1931,8 @@ void win32_desktop_size(int *w, int *h) {
         if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
         SDL_DisplayMode dm;
         if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w >= 640 && dm.h >= 480) {
-            dw = dm.w; dh = dm.h;
+            double sc = win32_retina_scale();
+            dw = (int)(dm.w * sc); dh = (int)(dm.h * sc);
         }
     } else {
         dw = 1920; dh = 1080;
@@ -1892,7 +1965,7 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
         /* Use borderless desktop-sized window instead of macOS Space fullscreen
          * so MoltenVK swapchain init never stalls before the event loop pumps. */
         SDL_SetWindowBordered(win, SDL_FALSE);
-        SDL_SetWindowSize(win, dw, dh);
+        SDL_SetWindowSize(win, (int)(dw / win32_retina_scale()), (int)(dh / win32_retina_scale()));
         SDL_SetWindowPosition(win, 0, 0);
         if (o) o->borderless_fs = 1;
         for (int i = 0; i < 64; i++) {
@@ -1909,7 +1982,7 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
     if (!getenv("ELF64_HEADLESS")) {
         SDL_SetWindowBordered(win, borderless ? SDL_FALSE : SDL_TRUE);
     }
-    int fw = req_w, fh = req_h;
+    int fw = (int)(req_w / win32_retina_scale()), fh = (int)(req_h / win32_retina_scale());
     if (!getenv("ELF64_HEADLESS")) {
         SDL_Rect ub;
         if (SDL_GetDisplayUsableBounds(0, &ub) == 0 && ub.w >= 320 && ub.h >= 240) {
@@ -2681,7 +2754,8 @@ void win32_script_input_tick(uint32_t frame) {
 }
 
 /* Test hook: ELF64_CONTROL_FILE names a file that a test driver appends commands to, one per line:
- * move X Y | look DX DY | down [BTN] | up [BTN] | click X Y | keydown VK | keyup VK | dump PATH | quit */
+ * move X Y | look DX DY | down [BTN] | up [BTN] | click X Y | keydown VK | keyup VK | dump PATH |
+ * watch ADDR LEN PATH (keeps PATH filled with a copy of that memory; LEN up to 4096) | quit */
 static char g_ctl_dump[1024];
 static char g_ctl_frame[1024];
 static atomic_int g_ctl_dump_ready, g_ctl_frame_ready, g_ctl_quit;
@@ -2691,6 +2765,8 @@ const char *win32_control_take_frame(void) {
 const char *win32_control_take_dump(void) {
     return atomic_exchange(&g_ctl_dump_ready, 0) ? g_ctl_dump : NULL;
 }
+/* a picture or frame capture is waiting, so the CPU needs the finished frame */
+int win32_control_wants_frame(void) { return atomic_load(&g_ctl_dump_ready) || atomic_load(&g_ctl_frame_ready); }
 int win32_control_quit(void) { return atomic_load(&g_ctl_quit); }
 
 static uint16_t control_vk_to_scan(int vk) {
@@ -2736,7 +2812,27 @@ static void control_key(uint64_t h, int vk, int dn) {
     if (g_raw_kbd_reg) msg_push(h, 0x00FF, 0, push_raw_keyboard((uint16_t)vk, sc, 0, dn, wm));
     msg_push(h, wm, (uint64_t)vk, 1ULL | ((uint64_t)sc << 16) | (dn ? 0ULL : (3ULL << 30)));
 }
+static uint64_t g_ctl_watch_addr;
+static uint32_t g_ctl_watch_len;
+static uint8_t *g_ctl_watch_out;
+static void control_watch_set(const char *args) {
+    unsigned long long addr; unsigned len; char path[1024];
+    if (sscanf(args, "%llx %u %1023[^\n]", &addr, &len, path) != 3 || !len || len > 4096) return;
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return;
+    void *m = ftruncate(fd, 4096) == 0 ? mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (m == MAP_FAILED) return;
+    if (g_ctl_watch_out) munmap(g_ctl_watch_out, 4096);
+    g_ctl_watch_out = m; g_ctl_watch_addr = addr; g_ctl_watch_len = len;
+}
+static void control_watch_tick(void) {
+    if (!g_ctl_watch_out) return;
+    mach_vm_size_t got = 0;
+    mach_vm_read_overwrite(mach_task_self(), g_ctl_watch_addr, g_ctl_watch_len, (mach_vm_address_t)(uintptr_t)g_ctl_watch_out, &got);
+}
 static void win32_control_file_drain(void) {
+    control_watch_tick();
     static const char *path;
     static int init, clicking;
     static long pos;
@@ -2745,6 +2841,9 @@ static void win32_control_file_drain(void) {
     if (!path || !*path) return;
     uint32_t frame = __atomic_load_n(&g_script_frame, __ATOMIC_ACQUIRE);
     if (frame < next_at) return;
+    static uint32_t seen = ~0u;
+    if (frame == seen) return; /* at most one look at the file per frame: games pump messages many times a frame */
+    seen = frame;
     uint64_t h = win32_primary_hwnd();
     if (clicking == 1) { control_button(h, 0, 1); clicking = 2; next_at = frame + 6; return; }
     if (clicking == 2) { control_button(h, 0, 0); clicking = 0; next_at = frame + 2; return; }
@@ -2769,6 +2868,7 @@ static void win32_control_file_drain(void) {
                 for (const uint8_t *s = (const uint8_t *)(ln + 5); *s; s++)
                     msg_push(h, 0x0102 /* WM_CHAR */, *s, 1ULL);
             }
+            else if (strcmp(op, "watch") == 0 && strlen(ln) > 6) control_watch_set(ln + 6);
             else if (strcmp(op, "quit") == 0) atomic_store(&g_ctl_quit, 1);
             else if (strcmp(op, "dump") == 0 && strlen(ln) > 5) {
                 snprintf(g_ctl_dump, sizeof(g_ctl_dump), "%s", ln + 5);
@@ -3120,6 +3220,7 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "DeleteCriticalSection",                w_DeleteCriticalSection },
     { "CreateThread",                         w_CreateThread },
     { "_beginthreadex",                       w_CreateThread },
+    { "_beginthread",                         w_beginthread },
     { "SuspendThread",                        w_SuspendThread },
     { "ResumeThread",                         w_ResumeThread },
     { "OpenThread", w_OpenThread }, { "GetThreadId", w_GetThreadId },

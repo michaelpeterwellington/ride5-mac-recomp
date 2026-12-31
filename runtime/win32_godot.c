@@ -1,3 +1,4 @@
+#include <strings.h>
 #include "runtime64.h"
 #include "win64_abi.h"
 #include "win32_common.h"
@@ -57,12 +58,15 @@ static void patch_pe_iat_slot(uint64_t thunk_va, uint64_t real_ptr) {
     }
 }
 
+extern uint64_t win32_msvcp_data_export(const char *name);
 void win32_patch_mingw_data_imports(void) {
     g_mingw_initenv = (uint64_t)(uintptr_t)g_rt_envp;
     for (size_t i = 0; i < g_rt_import_count; i++) {
         const char *nm = g_rt_imports[i].name;
         if (!nm) continue;
-        if (strcmp(nm, "__initenv") == 0)      patch_pe_iat_slot(g_rt_imports[i].addr, (uint64_t)(uintptr_t)&g_mingw_initenv);
+        uint64_t cxx = win32_msvcp_data_export(nm);
+        if (cxx) patch_pe_iat_slot(g_rt_imports[i].addr, cxx);
+        else if (strcmp(nm, "__initenv") == 0)      patch_pe_iat_slot(g_rt_imports[i].addr, (uint64_t)(uintptr_t)&g_mingw_initenv);
         else if (strcmp(nm, "_commode") == 0)  patch_pe_iat_slot(g_rt_imports[i].addr, (uint64_t)(uintptr_t)&g_mingw_commode);
         else if (strcmp(nm, "_fmode") == 0)    patch_pe_iat_slot(g_rt_imports[i].addr, (uint64_t)(uintptr_t)&g_mingw_fmode);
         else if (strcmp(nm, "_timezone") == 0) patch_pe_iat_slot(g_rt_imports[i].addr, (uint64_t)(uintptr_t)&g_mingw_tz);
@@ -651,12 +655,49 @@ static void w_GetDynamicTimeZoneInformation(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 static void w_GetUserDefaultUILanguage(CPU64 *c, void *ud) { (void)ud; c->rax = 0x0409; }
+/* Windows locale identifiers ([MS-LCID]); neutral names have only the low 10 bits. */
+static const struct { uint16_t id; const char *name; } k_lcid[] = {
+    {0x0409, "en-US"}, {0x0809, "en-GB"}, {0x0c09, "en-AU"}, {0x1009, "en-CA"}, {0x1409, "en-NZ"}, {0x1809, "en-IE"},
+    {0x040c, "fr-FR"}, {0x080c, "fr-BE"}, {0x0c0c, "fr-CA"}, {0x100c, "fr-CH"}, {0x0407, "de-DE"}, {0x0807, "de-CH"},
+    {0x0c07, "de-AT"}, {0x0410, "it-IT"}, {0x0810, "it-CH"}, {0x0c0a, "es-ES"}, {0x080a, "es-MX"}, {0x2c0a, "es-AR"},
+    {0x580a, "es-419"}, {0x0416, "pt-BR"}, {0x0816, "pt-PT"}, {0x0411, "ja-JP"}, {0x0412, "ko-KR"}, {0x0804, "zh-CN"},
+    {0x0404, "zh-TW"}, {0x0c04, "zh-HK"}, {0x1004, "zh-SG"}, {0x0419, "ru-RU"}, {0x0415, "pl-PL"}, {0x0405, "cs-CZ"},
+    {0x040e, "hu-HU"}, {0x041f, "tr-TR"}, {0x0413, "nl-NL"}, {0x0813, "nl-BE"}, {0x041d, "sv-SE"}, {0x0406, "da-DK"},
+    {0x040b, "fi-FI"}, {0x0414, "nb-NO"}, {0x0408, "el-GR"}, {0x0401, "ar-SA"}, {0x040d, "he-IL"}, {0x041e, "th-TH"},
+    {0x0421, "id-ID"}, {0x042a, "vi-VN"}, {0x0422, "uk-UA"}, {0x0418, "ro-RO"},
+    {0x0009, "en"}, {0x000c, "fr"}, {0x0007, "de"}, {0x0010, "it"}, {0x000a, "es"}, {0x0016, "pt"}, {0x0011, "ja"},
+    {0x0012, "ko"}, {0x0004, "zh-Hans"}, {0x7c04, "zh-Hant"}, {0x7804, "zh"}, {0x0019, "ru"}, {0x0015, "pl"},
+    {0x0005, "cs"}, {0x000e, "hu"}, {0x001f, "tr"}, {0x0013, "nl"}, {0x001d, "sv"}, {0x0006, "da"}, {0x000b, "fi"},
+    {0x0008, "el"}, {0x0001, "ar"}, {0x000d, "he"}, {0x001e, "th"}, {0x007f, ""},
+};
 static void w_LCIDToLocaleName(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rdx && c->r8 >= 6) win32_u8_to_w16("en-US", (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
-    c->rax = 6;
+    uint32_t id = (uint32_t)c->rcx;
+    const char *name = (id == 0 || id == 0x0400 || id == 0x0800) ? "en-US" : NULL;
+    for (size_t i = 0; !name && i < sizeof(k_lcid) / sizeof(k_lcid[0]); i++)
+        if (k_lcid[i].id == id) name = k_lcid[i].name;
+    if (!name) { c->rax = 0; return; }
+    size_t n = strlen(name) + 1;
+    if (c->rdx && c->r8) {
+        if (c->r8 < n) { c->rax = 0; return; }
+        win32_u8_to_w16(name, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+    }
+    c->rax = n;
 }
-static void w_LocaleNameToLCID(CPU64 *c, void *ud) { (void)ud; c->rax = 0x0409; }
+static void w_LocaleNameToLCID(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *w = (const uint16_t *)(uintptr_t)c->rcx;
+    char n[86];
+    size_t k = 0;
+    if (!w) { c->rax = 0x0409; return; } /* LOCALE_NAME_USER_DEFAULT */
+    while (k < sizeof(n) - 1 && w[k] && w[k] < 128) { n[k] = (char)w[k]; k++; }
+    n[k] = 0;
+    c->rax = 0; /* not a locale name */
+    if (w[k]) return;
+    if (!strcmp(n, "!x-sys-default-locale")) { c->rax = 0x0409; return; }
+    for (size_t i = 0; i < sizeof(k_lcid) / sizeof(k_lcid[0]); i++)
+        if (!strcasecmp(k_lcid[i].name, n)) { c->rax = k_lcid[i].id; return; }
+}
 static void w_HeapCreate(CPU64 *c, void *ud)       { (void)ud; c->rax = 0x10001ULL; }
 static void w_K32GetPerformanceInfo(CPU64 *c, void *ud) {
     (void)ud;
