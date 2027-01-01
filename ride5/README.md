@@ -63,6 +63,7 @@ Set `JOBS=4` before `build.sh` if the Mac runs short of memory.
 - **C++ library** (`runtime/win32_msvcp.c`, new): the Microsoft stream classes the game uses.
 - **Loading freeze** (`runtime/win32_64.c`): a thread that keeps retaking a lock can no longer starve the others, which stopped some races from loading.
 - **Graphics** (`runtime/d3d11_metal.m`, `runtime/dxbc_msl.c`): correct views, copies, samplers and buffer limits, and far less waiting between processor and graphics chip.
+- **Taken from x64-mac-recomp v1.1.1**: whole numbers passed exactly between shaders, several parts of a texture open at once, freeing of unused graphics objects, sound position, memory protection and waits on closed handles.
 - **Windows functions**: language codes, threads, text functions and full-resolution windows.
 
 ## Please don't

@@ -156,6 +156,15 @@ static const char *ps_out_type(const DxbcTranslated *out, int i) {
     }
     return "float4";
 }
+/* Integer interpolators carry raw bits, so they must be passed flat as integers: interpolating them as floats
+ * corrupts small values such as UE4's PRIMITIVE_ID. */
+static const char *varying_type(uint32_t comp_type) { return comp_type == 1 ? "uint4" : comp_type == 2 ? "int4" : "float4"; }
+static const char *varying_qual(uint32_t comp_type) { return comp_type == 1 || comp_type == 2 ? " [[flat]]" : ""; }
+static void emit_vs_output(StrBuf *sb, const DxbcSigElem *e, uint32_t r) {
+    int pos = e->sys_val == 1 || strcasecmp(e->semantic, "SV_POSITION") == 0;
+    if (!pos && (e->comp_type == 1 || e->comp_type == 2)) sb_appendf(sb, "    _out.o%u = as_type<%s>(o%u);\n", r, varying_type(e->comp_type), r);
+    else sb_appendf(sb, "    _out.o%u = o%u;\n", r, r);
+}
 static void emit_ps_output(StrBuf *sb, const DxbcTranslated *out, int i) {
     const char *t = ps_out_type(out, i);
     if (t[0] == 'f') sb_appendf(sb, "o%d", i);
@@ -711,11 +720,11 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 }
                 char sattr[48];
                 fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                sb_appendf(&sb, "    %s o%u [[user(%s)]]%s;\n", varying_type(out->outputs[i].comp_type), r, sattr, varying_qual(out->outputs[i].comp_type));
             } else {
                 char sattr[48];
                 fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                sb_appendf(&sb, "    %s o%u [[user(%s)]]%s;\n", varying_type(out->outputs[i].comp_type), r, sattr, varying_qual(out->outputs[i].comp_type));
             }
         }
         if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
@@ -736,7 +745,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 } else {
                     char sattr[48];
                     fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                    sb_appendf(&sb, "    %s o%u [[user(%s)]]%s;\n", varying_type(out->outputs[i].comp_type), r, sattr, varying_qual(out->outputs[i].comp_type));
                 }
             }
             if (!has_pos2) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
@@ -858,7 +867,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 } else {
                     char sattr[48];
                     fmt_sem_attr(&out->inputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 v%u [[user(%s)]];\n", r, sattr);
+                    sb_appendf(&sb, "    %s v%u [[user(%s)]]%s;\n", varying_type(out->inputs[i].comp_type), r, sattr, varying_qual(out->inputs[i].comp_type));
                 }
             }
             sb_appendf(&sb, "};\n\n");
@@ -922,7 +931,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             } else if (out->inputs[i].sys_val == 4 || strcasecmp(out->inputs[i].semantic, "SV_RENDERTARGETARRAYINDEX") == 0) {
                 sb_appendf(&sb, "    float4 v%u = as_type<float4>(uint4(_rtai, 0u, 0u, 0u));\n", r);
             } else {
-                sb_appendf(&sb, "    float4 v%u = in.v%u;\n", r, r);
+                sb_appendf(&sb, out->inputs[i].comp_type == 1 || out->inputs[i].comp_type == 2
+                                    ? "    float4 v%u = as_type<float4>(in.v%u);\n" : "    float4 v%u = in.v%u;\n", r, r);
             }
         }
         sb_appendf(&sb, "    float4 o0 = float4(0.0);\n");
@@ -1081,7 +1091,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     uint32_t r = out->outputs[i].reg & 31U;
                     if (seen_out & (1U << r)) continue;
                     seen_out |= (1U << r);
-                    sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
+                    emit_vs_output(&sb, &out->outputs[i], r);
                 }
                 if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
                 emit_vs_layer(&sb, out);
@@ -2076,7 +2086,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 uint32_t r = out->outputs[i].reg & 31U;
                 if (seen_out2 & (1U << r)) continue;
                 seen_out2 |= (1U << r);
-                sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
+                emit_vs_output(&sb, &out->outputs[i], r);
             }
             if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
             emit_vs_layer(&sb, out);

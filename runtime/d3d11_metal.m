@@ -76,6 +76,15 @@ typedef struct {
 } D3D11BufferObj;
 
 typedef struct {
+    uint8_t  *cpu;
+    uint32_t  subres;
+    uint32_t  mip;
+    uint32_t  slice;
+    uint32_t  pitch;
+    uint32_t  maptype;
+} D3D11TexMap;
+
+typedef struct {
     ComBase          base;
     id<MTLTexture>   mtl_tex;
     id<MTLTexture>   view_arr;
@@ -89,11 +98,9 @@ typedef struct {
     uint32_t         dxgi_fmt;
     MTLPixelFormat   mtl_fmt;
     uint32_t         usage;
-    uint8_t         *mapped_cpu;
-    uint32_t         mapped_mip;
-    uint32_t         mapped_slice;
-    uint32_t         mapped_pitch;
-    uint32_t         mapped_maptype;
+    D3D11TexMap     *maps;       /* one entry per mapped subresource */
+    uint32_t         map_count;
+    uint32_t         map_cap;
     int              is_1d;
     uint64_t         gpu_tag;            /* command buffer of the last copy or upload into this texture */
 } D3D11Texture2DObj;
@@ -701,6 +708,24 @@ static void ctx_unbind_object(ComBase *b) {
                 }
                 break;
             }
+            case COM_SAMPLER: {
+                D3D11SamplerObj *s = (D3D11SamplerObj *)b;
+                for (int i = 0; i < 16; i++) {
+                    if (ctx->vs_samplers[i] == s) ctx->vs_samplers[i] = NULL;
+                    if (ctx->ps_samplers[i] == s) ctx->ps_samplers[i] = NULL;
+                    if (ctx->cs_samplers[i] == s) ctx->cs_samplers[i] = NULL;
+                }
+                break;
+            }
+            case COM_DEPTH_STENCIL_STATE:
+                if (ctx->ds_state == (D3D11DepthStencilStateObj *)b) ctx->ds_state = NULL;
+                break;
+            case COM_RASTERIZER_STATE:
+                if (ctx->rs_state == (D3D11RasterizerStateObj *)b) ctx->rs_state = NULL;
+                break;
+            case COM_CSHADER:
+                if (ctx->cs == (D3D11ShaderObj *)b) ctx->cs = NULL;
+                break;
             default: break;
         }
     }
@@ -731,8 +756,8 @@ static int32_t com_release_obj(ComBase *b) {
             MTL_DROP(t->mtl_tex);
             MTL_DROP(t->view_arr);
             MTL_DROP(t->view_single);
-            free(t->mapped_cpu);
-            t->mapped_cpu = NULL;
+            for (uint32_t i = 0; i < t->map_count; i++) free(t->maps[i].cpu);
+            free(t->maps);
             free(t);
             break;
         }
@@ -778,8 +803,40 @@ static int32_t com_release_obj(ComBase *b) {
         case COM_MULTITHREAD:
             free(b);
             break;
+        case COM_SAMPLER: {
+            D3D11SamplerObj *s = (D3D11SamplerObj *)b;
+            ctx_unbind_object(b);
+            MTL_DROP(s->mtl_sampler);
+            free(s);
+            break;
+        }
+        case COM_DEPTH_STENCIL_STATE: {
+            D3D11DepthStencilStateObj *d = (D3D11DepthStencilStateObj *)b;
+            ctx_unbind_object(b);
+            MTL_DROP(d->mtl_dss);
+            free(d);
+            break;
+        }
+        case COM_RASTERIZER_STATE:
+            ctx_unbind_object(b);
+            free(b);
+            break;
+        case COM_CSHADER: {
+            D3D11ShaderObj *sh = (D3D11ShaderObj *)b;
+            ctx_unbind_object(b);
+            MTL_DROP(sh->mtl_fn);
+            MTL_DROP(sh->mtl_fn_layered);
+            MTL_DROP(sh->mtl_cpso);
+            free(sh->info.msl_source);
+            free(sh->bc_copy);
+            free(sh);
+            break;
+        }
+        case COM_GENERIC_STATE:
+            free(b);
+            break;
         default:
-            /* Shaders, input layouts, and state objects stay allocated because pso_cache keys on raw pointers. */
+            /* VS/PS shaders, input layouts, and blend states stay allocated because pso_cache keys on raw pointers. */
             break;
     }
     d3d11_unlock();
@@ -3246,7 +3303,13 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
                             tag[tlen] = '\0';
                             const char *hit = strstr(vsout, tag);
                             if (!hit || hit >= vsout_end) {
-                                int n = snprintf(pad + plen, sizeof(pad) - plen, "    float4 _pad_%d %s;\n", npad++, tag);
+                                const char *ls = u;
+                                while (ls > psin && ls[-1] != '\n') ls--;
+                                const char *le = strchr(e + 3, ';');
+                                while (*ls == ' ' || *ls == '\t') ls++;
+                                const char *pty = strncmp(ls, "uint4 ", 6) == 0 ? "uint4" : (strncmp(ls, "int4 ", 5) == 0 ? "int4" : "float4");
+                                const char *flat = (le && strstr(e + 3, "[[flat]]") && strstr(e + 3, "[[flat]]") < le) ? " [[flat]]" : "";
+                                int n = snprintf(pad + plen, sizeof(pad) - plen, "    %s _pad_%d %s%s;\n", pty, npad++, tag, flat);
                                 if (n > 0 && plen + (size_t)n < sizeof(pad)) plen += (size_t)n;
                             }
                         }
@@ -4142,18 +4205,36 @@ static void ctx_Map(CPU64 *c, void *ud) {
         uint32_t md = vol ? (uint32_t)t->mtl_tex.depth >> mip : 1; if (md == 0) md = 1;
         size_t slice_bytes = (size_t)row_pitch * nrows, total = slice_bytes * md; /* a volume maps every depth slice */
         if (vol) slice = 0;
-        if (t->mapped_cpu) free(t->mapped_cpu);
-        t->mapped_cpu = (uint8_t *)calloc(1, total ? total : 16);
-        t->mapped_mip = mip;
-        t->mapped_slice = slice;
-        t->mapped_pitch = row_pitch;
-        t->mapped_maptype = map_type;
+        D3D11TexMap *mp = NULL;
+        for (uint32_t i = 0; i < t->map_count; i++) {
+            if (t->maps[i].subres == subres) { mp = &t->maps[i]; break; }
+        }
+        if (!mp) {
+            if (t->map_count >= t->map_cap) {
+                uint32_t ncap = t->map_cap ? t->map_cap * 2U : 4U;
+                D3D11TexMap *nm = (D3D11TexMap *)realloc(t->maps, (size_t)ncap * sizeof(D3D11TexMap));
+                if (!nm) { c->rax = E_FAIL_HR; d3d11_unlock(); return; }
+                t->maps = nm;
+                t->map_cap = ncap;
+            }
+            mp = &t->maps[t->map_count++];
+            memset(mp, 0, sizeof(*mp));
+        } else {
+            free(mp->cpu);
+        }
+        mp->cpu = (uint8_t *)calloc(1, total ? total : 16);
+        if (!mp->cpu) { *mp = t->maps[--t->map_count]; c->rax = E_FAIL_HR; d3d11_unlock(); return; }
+        mp->subres = subres;
+        mp->mip = mip;
+        mp->slice = slice;
+        mp->pitch = row_pitch;
+        mp->maptype = map_type;
         if ((map_type == 1 || map_type == 2 || map_type == 3 || map_type == 5) && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex &&
             t->mtl_tex.storageMode != MTLStorageModePrivate) {
-            [t->mtl_tex getBytes:t->mapped_cpu bytesPerRow:row_pitch bytesPerImage:vol ? slice_bytes : 0
+            [t->mtl_tex getBytes:mp->cpu bytesPerRow:row_pitch bytesPerImage:vol ? slice_bytes : 0
                       fromRegion:MTLRegionMake3D(0, 0, 0, mw, mh, md) mipmapLevel:mip slice:slice];
         }
-        W64(mapped_va + 0, (uint64_t)(uintptr_t)t->mapped_cpu);
+        W64(mapped_va + 0, (uint64_t)(uintptr_t)mp->cpu);
         W32(mapped_va + 8, row_pitch);
         W32(mapped_va + 12, (uint32_t)slice_bytes);
         c->rax = S_OK_HR;
@@ -4168,22 +4249,26 @@ static void ctx_Unmap(CPU64 *c, void *ud) {
     (void)ud;
     D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
     ComBase *res = (ComBase *)(uintptr_t)c->rdx;
+    uint32_t subres = (uint32_t)c->r8;
     if (res && res->kind == COM_TEXTURE2D) {
         d3d11_lock();
         D3D11Texture2DObj *t = (D3D11Texture2DObj *)res;
-        if (t->mapped_cpu) {
-            if (t->mapped_maptype != 1 && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex) {
-                uint32_t mip = t->mapped_mip < t->mip_levels ? t->mapped_mip : 0;
+        for (uint32_t i = 0; i < t->map_count; i++) {
+            if (t->maps[i].subres != subres) continue;
+            D3D11TexMap mp = t->maps[i];
+            t->maps[i] = t->maps[--t->map_count];
+            if (mp.maptype != 1 && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex) {
+                uint32_t mip = mp.mip < t->mip_levels ? mp.mip : 0;
                 uint32_t mw = t->width >> mip; if (mw == 0) mw = 1;
                 uint32_t mh = t->height >> mip; if (mh == 0) mh = 1;
                 int vol = t->mtl_tex.textureType == MTLTextureType3D;
                 uint32_t md = vol ? (uint32_t)t->mtl_tex.depth >> mip : 1; if (md == 0) md = 1;
-                tex_upload(ctx, t, mip, t->mapped_slice, MTLRegionMake3D(0, 0, 0, mw, mh, md), t->mapped_cpu, t->mapped_pitch,
-                           (size_t)t->mapped_pitch * dxgi_num_rows(t->dxgi_fmt, mh));
+                tex_upload(ctx, t, mip, mp.slice, MTLRegionMake3D(0, 0, 0, mw, mh, md), mp.cpu, mp.pitch,
+                           (size_t)mp.pitch * dxgi_num_rows(t->dxgi_fmt, mh));
                 if (mip < 32) t->populated_mips |= (1U << mip);
             }
-            free(t->mapped_cpu);
-            t->mapped_cpu = NULL;
+            free(mp.cpu);
+            break;
         }
         d3d11_unlock();
     }
