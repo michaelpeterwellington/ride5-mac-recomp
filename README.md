@@ -1,83 +1,77 @@
 # RIDE 5 on Apple Silicon
 
-Builds a native Apple Silicon version of **RIDE 5** from your own Windows copy of the game. Start with **[ride5/README.md](ride5/README.md)**.
+Turns the Windows version of RIDE 5 into a native ARM64 Mac program, without Wine or Rosetta. Unofficial, and not made or endorsed by Milestone.
 
-**No game files are in this repository.** This is a modified copy of [x64-mac-recomp](https://github.com/Zertrox123/x64-mac-recomp) by Zertrox123 (MIT licence), based on commit `6666037`. The original README follows.
+**No game files are in this repository.** You build it from your own copy of the game.
 
----
+## What you need
 
-# x64-mac-recomp
-
-[![CI](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Compatibility Matrix](https://img.shields.io/badge/compatibility-matrix-green.svg)](docs/COMPATIBILITY.md)
-
-Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple Silicon. Turns Windows (PE32+ x64 and PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/`.so`), macOS Intel (`x86_64` and legacy `i386`), and VST2 audio plugins into native ARM64 `.app`, `.dmg`, and `.component` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
-
-## How to install
-
-Requires macOS on Apple Silicon (M1–M4). Choose one method:
-
-1. **Homebrew (CLI)**
-
-   ```sh
-   brew install Zertrox123/tap/x64-mac-recomp
-   ```
-
-2. **Standalone app (no Homebrew needed)**
-
-   Download `x64-mac-recomp-v1.1.0-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
-
-   Because the app is ad-hoc signed, if Gatekeeper blocks the first launch, run `xattr -cr /Applications/x64-mac-recomp.app` or right-click and choose **Open**.
-
-3. **From source**
-
-   Install Xcode Command Line Tools (`xcode-select --install`) and dependencies, then clone and build:
-
-   ```sh
-   brew install capstone sdl2 cairo pango molten-vk vulkan-headers lld mono innoextract p7zip
-   git clone https://github.com/Zertrox123/x64-mac-recomp.git
-   cd x64-mac-recomp
-   make
-   ```
-
-## Tested Games & Compatibility
-
-See **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)** for the full list of tested games, engines, CI-verified binary formats, screenshots/GIF demos, and known limitations.
-
-### New in v1.0.0
-
-Three Unity games now go from the main menu to a real match, including private online rooms.
-
-| Lethal Company | Phasmophobia | R.E.P.O. |
-| --- | --- | --- |
-| ![Lethal Company exterior with volumetric fog](docs/unity_lc_exterior.jpg) | ![Phasmophobia house with flashlight and spirit box](docs/unity_phasmo_house.jpg) | ![R.E.P.O. gameplay](docs/unity_repo_gameplay.jpg) |
-| Menus, hosting, landing, volumetric fog, LAN co-op with voice both ways | Menus, options, full contracts, private rooms, voice connection | Menus, tutorial, solo, private online lobby and match |
-
-**Not tested yet.** A second player joining over Steam and a real microphone (tests used recorded audio). These three games still need a manual build with extra modules, so the one-click path is not guaranteed to produce them.
-
-## Quick Start
+- An Apple Silicon Mac with about 20 GB free, on the same disk as the game
+- Your own **Windows** copy of RIDE 5, installed in a folder on this Mac. Nothing here includes or downloads the game.
+- Xcode command line tools: `xcode-select --install`
+- [Homebrew](https://brew.sh), then:
 
 ```sh
-make              # Interactive terminal launcher
-make gui          # Cocoa GUI at build/x64-mac-recomp.app
-make release-dmg  # Standalone zero-Homebrew app + DMG
-make dmg EXE="/path/to/Game.exe"
-./scripts/build_tf2.sh
-./scripts/build_portal_revolution.sh
-make check        # 36 unit tests + 12 E2E suites
+brew install capstone sdl2 cairo pango molten-vk vulkan-headers lld mono innoextract p7zip
 ```
 
-See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the public game/API matrix, [docs/GUIDES.md](docs/GUIDES.md) for per-format recipes (Windows x64/x86, Linux ELF64, macOS Intel/`i386`, VST2, MacPorts), [docs/DEEP_DIVE.md](docs/DEEP_DIVE.md) for architecture tradeoffs and the benchmark protocol, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for Steam `download_depot` recipes, CLI menu details, module layout, and test suite breakdown.
+### Your RIDE 5 folder
 
-## In production
+It is the folder with `ride5.exe` in it. If you run Steam for Windows on the Mac (for example in CrossOver), it is inside that Steam's `steamapps/common/RIDE 5`. The scripts look in `~/Games/RIDE 5` unless you give another folder.
 
-Planned games currently being integrated or queued for testing (not yet verified playable):
+## Build
 
-- **Unity (D3D11):** Content Warning, ULTRAKILL, Mouthwashing, MiSide, Iron Lung, Supermarket Simulator, Schedule I, Outer Wilds, Risk of Rain 2, The Forest, Sons of the Forest
-- **Unreal Engine 4/5 (D3D11):** Deep Rock Galactic, Escape the Backrooms, Poppy Playtime Chapter 1, Chained Together
-- **Source 1 (D3D9):** Left 4 Dead 2, Black Mesa
+```sh
+git clone https://github.com/michaelpeterwellington/ride5-mac-recomp.git
+cd ride5-mac-recomp
+ride5/check.sh "/path/to/RIDE 5"     # says what is missing; changes nothing
+ride5/build.sh "/path/to/RIDE 5"     # long: it converts and compiles the whole game program
+ride5/play.sh
+```
 
-## Legal
+The result goes in `build/ride5/`, which git ignores. The build only reads your game folder, and makes its own copy of the game to run from (on the same disk that copy takes almost no extra space).
 
-MIT-licensed clean-room interoperability tool containing **no copyrighted game files, binaries, or proprietary SDKs**. Supply your own legally obtained copies (Steamworks delegates auth to your local native Steam client and never bypasses DRM). Third-party libraries packaged inside `.app`/`.dmg` remain dynamically linked under their own licenses (zlib, LGPL-2.1, FTL/GPL-2.0, MIT/BSD, Apache-2.0). All game, engine, and platform names are trademarks of their respective owners and this project is unofficial.
+| Script | Does |
+| --- | --- |
+| `check.sh` | checks the Mac and the game folder |
+| `build.sh` | the full build |
+| `relink.sh` | after a change in `runtime/`: rebuilds only that and links again |
+| `play.sh` | starts the game; saves go in `build/ride5/home`, apart from your Windows saves |
+
+Set `JOBS=4` before `build.sh` if the Mac runs short of memory.
+
+## Good to know
+
+- It runs **offline only**. At the start, answer the "Milestone services" message with Continue, then Cancel. The online features and the anti-cheat are not part of this build.
+- Tracks can take up to two minutes to load.
+- Tested with the game program whose SHA-256 is `0ee75bedf45887205a71612176bc0080843769aec42d3cf1f8207ca1d966b23b`. Another game version may need more work.
+
+## Settings (environment variables)
+
+| Variable | Effect |
+| --- | --- |
+| `ELF64_RETINA=1` | offers the screen's full resolution in the game's video settings |
+| `MTL_HUD_ENABLED=1` | Apple's FPS display |
+| `ELF64_NO_VSYNC=1` | no vertical sync |
+| `ELF64_SAFE_MATH=1` | strict shader maths, if you see graphics faults |
+| `ELF64_STALL_LOG=1` | logs where the processor waited for the graphics chip |
+| `ELF64_AUDIO_LEVEL=1` | logs sound levels once a second |
+| `ELF64_CONTROL_FILE=path` | reads key presses and picture requests from a file, for testing |
+
+## What was changed from x64-mac-recomp
+
+- **Converter** (`tools/lift64.py`): data stored among the code is no longer converted as code, and overlapping copies of functions are avoided, so a program this large can be built.
+- **Processor details** (`runtime/runtime64.c`): a complete CPUID answer.
+- **C++ library** (`runtime/win32_msvcp.c`, new): the Microsoft stream classes the game uses.
+- **Loading freeze** (`runtime/win32_64.c`): a thread that keeps retaking a lock can no longer starve the others, which stopped some races from loading.
+- **Graphics** (`runtime/d3d11_metal.m`, `runtime/dxbc_msl.c`): correct views, copies, samplers and buffer limits, and far less waiting between processor and graphics chip.
+- **Taken from x64-mac-recomp v1.1.1**: whole numbers passed exactly between shaders, several parts of a texture open at once, freeing of unused graphics objects, sound position, memory protection and waits on closed handles.
+- **Windows functions**: language codes, threads, text functions and full-resolution windows.
+
+## Please don't
+
+Share `build/` or the finished program. Both contain the game's own code, converted. Share this repository instead.
+
+## Credits and licence
+
+This is a modified copy of [x64-mac-recomp](https://github.com/Zertrox123/x64-mac-recomp) by Zertrox123, based on commit `6666037`, under the [MIT licence](LICENSE). Its [original README](docs/X64-MAC-RECOMP.md) covers the other games and formats it supports. RIDE 5 is a trademark of its owner.

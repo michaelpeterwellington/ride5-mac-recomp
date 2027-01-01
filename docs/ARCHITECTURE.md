@@ -1,6 +1,6 @@
 # Architecture, Builds, and Verification
 
-Technical reference moved out of the main [README.md](../README.md) to keep the landing page short.
+Technical reference moved out of the original [README](X64-MAC-RECOMP.md) to keep the landing page short.
 
 ## Steam Depot Recipes
 
